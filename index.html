@@ -2,563 +2,784 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Phone Rotation Viewer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Cylinder Circuit</title>
   <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      height: 100%;
-      background: black;
-      overflow: hidden;
+    :root {
+      color-scheme: dark;
+      --cyan: #4ff6ff;
+      --red: #ff3158;
+      --blue: #247cff;
     }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 50% 35%, #10244d 0%, #050b1c 36%, #01030a 76%),
+        #01030a;
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+
+    body::after {
+      position: fixed;
+      inset: 0;
+      z-index: 2;
+      pointer-events: none;
+      content: "";
+      background:
+        repeating-linear-gradient(
+          to bottom,
+          transparent 0,
+          transparent 3px,
+          rgba(78, 214, 255, 0.025) 4px
+        ),
+        radial-gradient(circle, transparent 48%, rgba(0, 0, 0, 0.72) 100%);
+      mix-blend-mode: screen;
+    }
+
     #glCanvas {
       display: block;
-      position: absolute;
-      left: 50%;
-      transform: translateX(-50%);
+      width: 100%;
+      height: 100%;
+      touch-action: none;
     }
+
+    .hud {
+      position: fixed;
+      z-index: 3;
+      pointer-events: none;
+      user-select: none;
+    }
+
+    .score {
+      top: max(24px, env(safe-area-inset-top));
+      left: 50%;
+      display: flex;
+      align-items: center;
+      gap: clamp(22px, 4vw, 54px);
+      transform: translateX(-50%);
+      font-family: Consolas, monospace;
+      font-size: clamp(42px, 7vw, 82px);
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .score span {
+      min-width: 1.8em;
+      text-align: center;
+    }
+
+    #redScore {
+      color: #ff6682;
+      text-shadow: 0 0 12px var(--red);
+    }
+
+    #blueScore {
+      color: #70b3ff;
+      text-shadow: 0 0 12px var(--blue);
+    }
+
+    .score i {
+      width: clamp(48px, 8vw, 110px);
+      height: 2px;
+      background: linear-gradient(90deg, var(--red), rgba(255, 255, 255, 0.7), var(--blue));
+      box-shadow: 0 0 8px rgba(120, 220, 255, 0.8);
+    }
+
+    #flash {
+      position: fixed;
+      inset: 0;
+      z-index: 4;
+      pointer-events: none;
+      opacity: 0;
+      background: white;
+    }
+
   </style>
 </head>
 <body>
-<canvas id="glCanvas"></canvas>
+  <canvas id="glCanvas"></canvas>
 
-<script type="module">
-import { AbsoluteOrientationSensor } from './motion-sensors.js';
+  <div class="hud score">
+    <span id="redScore">00</span>
+    <i></i>
+    <span id="blueScore">00</span>
+  </div>
+  <div id="flash"></div>
 
-(function() {
-  // ---------------------------------------------------------
-  // 1) Fixed viewer config
-  // ---------------------------------------------------------
-  const mode = 'electronics32';
-  const numViews = 32;
-  const rotationDirection = 1;
-  const textureColumns = 8;
-  const textureRows = 4;
-  const textureSwapIntervalMs = 10000;
+  <script type="module">
+  import { AbsoluteOrientationSensor } from "./motion-sensors.js";
 
-  let rotationAngle = 0;
-  let initialRotationAngle = null;
-  let initialModelQuaternion = null;
-  let hasSensorReading = false;
-  let orientationUnsupportedMessageShown = false;
+  (() => {
+    "use strict";
 
-  function wrapAngle(angle) {
-    return Math.atan2(Math.sin(angle), Math.cos(angle));
-  }
+    const canvas = document.getElementById("glCanvas");
+    const gl = canvas.getContext("webgl", {
+      alpha: true,
+      antialias: true,
+      premultipliedAlpha: false
+    });
 
-  function positiveModulo(value, divisor) {
-    return ((value % divisor) + divisor) % divisor;
-  }
-
-  function showSensorMessage(message) {
-    if (orientationUnsupportedMessageShown) {
-      return;
-    }
-    orientationUnsupportedMessageShown = true;
-
-    const messageEl = document.createElement('p');
-    messageEl.style.color = 'white';
-    messageEl.style.textAlign = 'center';
-    messageEl.style.marginTop = '20px';
-    messageEl.textContent = message;
-    document.body.appendChild(messageEl);
-  }
-
-  function frameIndexFromRotation(currentAngle, initialAngle, totalFrames) {
-    if (!Number.isFinite(currentAngle) || !Number.isFinite(initialAngle)) {
-      return 0;
-    }
-
-    const angleDelta = wrapAngle(currentAngle - initialAngle);
-    const viewOffset = Math.round((angleDelta / (Math.PI * 2)) * numViews) * rotationDirection;
-    return positiveModulo(viewOffset, totalFrames);
-  }
-
-  function invertQuaternion(quaternion) {
-    const [x, y, z, w] = quaternion;
-    return [-x, -y, -z, w];
-  }
-
-  function multiplyQuaternions(a, b) {
-    return [
-      a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-      a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-      a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
-    ];
-  }
-
-  function normalizeQuaternion(quaternion) {
-    const length = Math.hypot(quaternion[0], quaternion[1], quaternion[2], quaternion[3]);
-    if (length === 0) {
-      return null;
-    }
-    return quaternion.map((value) => value / length);
-  }
-
-  function signedTwistAngle(quaternion, axis) {
-    const projected = [
-      axis[0] * (quaternion[0] * axis[0] + quaternion[1] * axis[1] + quaternion[2] * axis[2]),
-      axis[1] * (quaternion[0] * axis[0] + quaternion[1] * axis[1] + quaternion[2] * axis[2]),
-      axis[2] * (quaternion[0] * axis[0] + quaternion[1] * axis[1] + quaternion[2] * axis[2]),
-      quaternion[3]
-    ];
-    const twist = normalizeQuaternion(projected);
-    if (!twist) {
-      return 0;
-    }
-
-    const axisComponent = twist[0] * axis[0] + twist[1] * axis[1] + twist[2] * axis[2];
-    return 2 * Math.atan2(axisComponent, twist[3]);
-  }
-
-  function updateRotationFromQuaternion(quaternion) {
-    if (!quaternion) {
+    if (!gl) {
+      document.body.textContent = "WebGL is required";
       return;
     }
 
-    // Match the W3C orientation-phone demo convention:
-    // model.quaternion.fromArray(sensor.quaternion).inverse().
-    const modelQuaternion = invertQuaternion(quaternion);
-    if (!initialModelQuaternion) {
-      initialModelQuaternion = modelQuaternion;
-    }
+    const COLS = 48;
+    const ROWS = 18;
+    const RADIUS = 4.15;
+    const CELL_HEIGHT = 0.42;
+    const ARENA_HEIGHT = ROWS * CELL_HEIGHT;
+    const STEP_MS = 115;
+    const COLORS = {
+      red: [1.0, 0.055, 0.22],
+      blue: [0.025, 0.34, 1.0],
+      cyan: [0.08, 0.86, 1.0]
+    };
 
-    const relativeQuaternion = multiplyQuaternions(
-      invertQuaternion(initialModelQuaternion),
-      modelQuaternion
-    );
+    const state = {
+      baseYaw: -0.38,
+      distance: 21.5,
+      lastStep: performance.now(),
+      roundOverAt: 0,
+      sensorYaw: 0,
+      initialModelQuaternion: null,
+      hasSensorReading: false,
+      scores: { red: 0, blue: 0 },
+      occupied: new Map(),
+      players: []
+    };
 
-    rotationAngle = signedTwistAngle(relativeQuaternion, [0, 0, 1]);
-    if (initialRotationAngle === null) {
-      initialRotationAngle = 0;
-    }
-    hasSensorReading = true;
-  }
+    const redScore = document.getElementById("redScore");
+    const blueScore = document.getElementById("blueScore");
+    const flash = document.getElementById("flash");
 
-  async function requestDeviceOrientationPermission() {
-    if (!window.DeviceOrientationEvent ||
-        typeof window.DeviceOrientationEvent.requestPermission !== 'function') {
-      return true;
-    }
+    const vertexShaderSource = `
+      attribute vec3 aPosition;
+      attribute vec4 aColor;
+      uniform mat4 uMvp;
+      varying vec4 vColor;
+      varying float vFog;
 
-    try {
-      const permission = await window.DeviceOrientationEvent.requestPermission();
-      return permission === 'granted';
-    } catch (error) {
-      console.warn('Unable to request DeviceOrientationEvent permission:', error);
-      return false;
-    }
-  }
-
-  function needsDeviceOrientationPermissionGesture() {
-    return window.DeviceOrientationEvent &&
-           typeof window.DeviceOrientationEvent.requestPermission === 'function';
-  }
-
-  function showSensorPermissionButton() {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = 'Enable motion';
-    button.style.position = 'absolute';
-    button.style.left = '50%';
-    button.style.top = '50%';
-    button.style.transform = 'translate(-50%, -50%)';
-    button.style.zIndex = '1';
-    button.style.padding = '12px 18px';
-    button.style.border = '1px solid white';
-    button.style.borderRadius = '6px';
-    button.style.background = 'black';
-    button.style.color = 'white';
-    button.style.font = '16px system-ui, sans-serif';
-    button.style.cursor = 'pointer';
-
-    button.addEventListener('click', () => {
-      button.remove();
-      startOrientationSensor();
-    }, { once: true });
-
-    document.body.appendChild(button);
-  }
-
-  function initSensor() {
-    try {
-      const sensor = new AbsoluteOrientationSensor({
-        frequency: 60,
-        coordinateSystem: 'screen',
-        referenceFrame: 'screen'
-      });
-
-      sensor.onreading = () => updateRotationFromQuaternion(sensor.quaternion);
-      sensor.onerror = (event) => {
-        if (event.error && event.error.name === 'NotReadableError') {
-          showSensorMessage('Sensor is not available.');
-        } else {
-          console.warn('AbsoluteOrientationSensor error:', event.error);
-        }
-      };
-      sensor.start();
-    } catch (error) {
-      showSensorMessage('Device orientation sensor could not be started.');
-      console.warn('Unable to start AbsoluteOrientationSensor:', error);
-    }
-
-    window.setTimeout(() => {
-      if (!hasSensorReading) {
-        showSensorMessage('Device orientation rotation is not supported on this device/browser.');
+      void main() {
+        vec4 clip = uMvp * vec4(aPosition, 1.0);
+        gl_Position = clip;
+        vColor = aColor;
+        vFog = smoothstep(0.05, 1.0, clip.z / clip.w);
       }
-    }, 2000);
-  }
+    `;
 
-  async function startOrientationSensor() {
-    if (!await requestDeviceOrientationPermission()) {
-      console.log('Permission to use device orientation was denied.');
-      return;
+    const fragmentShaderSource = `
+      precision mediump float;
+      varying vec4 vColor;
+      varying float vFog;
+
+      void main() {
+        vec3 fogColor = vec3(0.006, 0.016, 0.045);
+        vec3 color = mix(vColor.rgb, fogColor, vFog * 0.44);
+        gl_FragColor = vec4(color, vColor.a);
+      }
+    `;
+
+    function createShader(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(shader));
+      }
+      return shader;
     }
 
-    if (navigator.permissions) {
-      Promise.all([
-        navigator.permissions.query({ name: 'accelerometer' }),
-        navigator.permissions.query({ name: 'magnetometer' }),
-        navigator.permissions.query({ name: 'gyroscope' })
-      ]).then((results) => {
-        if (results.every((result) => result.state === 'granted')) {
-          initSensor();
-        } else {
-          console.log('Permission to use sensor was denied.');
+    const program = gl.createProgram();
+    gl.attachShader(program, createShader(gl.VERTEX_SHADER, vertexShaderSource));
+    gl.attachShader(program, createShader(gl.FRAGMENT_SHADER, fragmentShaderSource));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program));
+    }
+
+    const aPosition = gl.getAttribLocation(program, "aPosition");
+    const aColor = gl.getAttribLocation(program, "aColor");
+    const uMvp = gl.getUniformLocation(program, "uMvp");
+    const surfaceBuffer = gl.createBuffer();
+    const gridBuffer = gl.createBuffer();
+    const dynamicBuffer = gl.createBuffer();
+
+    gl.useProgram(program);
+    gl.enableVertexAttribArray(aPosition);
+    gl.enableVertexAttribArray(aColor);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    function perspective(out, fov, aspect, near, far) {
+      const f = 1 / Math.tan(fov / 2);
+      out.fill(0);
+      out[0] = f / aspect;
+      out[5] = f;
+      out[10] = (far + near) / (near - far);
+      out[11] = -1;
+      out[14] = (2 * far * near) / (near - far);
+      return out;
+    }
+
+    function normalize(v) {
+      const length = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / length, v[1] / length, v[2] / length];
+    }
+
+    function cross(a, b) {
+      return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+      ];
+    }
+
+    function lookAt(out, eye, center, up) {
+      const z = normalize([eye[0] - center[0], eye[1] - center[1], eye[2] - center[2]]);
+      const x = normalize(cross(up, z));
+      const y = cross(z, x);
+
+      out[0] = x[0]; out[1] = y[0]; out[2] = z[0]; out[3] = 0;
+      out[4] = x[1]; out[5] = y[1]; out[6] = z[1]; out[7] = 0;
+      out[8] = x[2]; out[9] = y[2]; out[10] = z[2]; out[11] = 0;
+      out[12] = -(x[0] * eye[0] + x[1] * eye[1] + x[2] * eye[2]);
+      out[13] = -(y[0] * eye[0] + y[1] * eye[1] + y[2] * eye[2]);
+      out[14] = -(z[0] * eye[0] + z[1] * eye[1] + z[2] * eye[2]);
+      out[15] = 1;
+      return out;
+    }
+
+    function multiply(out, a, b) {
+      const result = new Float32Array(16);
+      for (let column = 0; column < 4; column += 1) {
+        for (let row = 0; row < 4; row += 1) {
+          let sum = 0;
+          for (let i = 0; i < 4; i += 1) {
+            sum += a[i * 4 + row] * b[column * 4 + i];
+          }
+          result[column * 4 + row] = sum;
         }
-      }).catch(() => {
-        console.log('Integration with Permissions API is not enabled, still try to start app.');
-        initSensor();
-      });
-    } else {
-      console.log('No Permissions API, still try to start app.');
-      initSensor();
+      }
+      out.set(result);
+      return out;
     }
-  }
 
-  if (needsDeviceOrientationPermissionGesture()) {
-    showSensorPermissionButton();
-  } else {
-    startOrientationSensor();
-  }
-
-  // ---------------------------------------------------------
-  // 2) Canvas and WebGL setup
-  // ---------------------------------------------------------
-  const canvas = document.getElementById('glCanvas');
-  const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-  if (!gl) {
-    alert('WebGL not supported');
-    return;
-  }
-
-  function resizeCanvas() {
-    const h = window.innerHeight;
-    const w = h / 2; // half the height => tall vertical layout
-
-    canvas.style.height = h + 'px';
-    canvas.style.width  = w + 'px';
-
-    canvas.width  = w;
-    canvas.height = h;
-    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
-  }
-  window.addEventListener('resize', resizeCanvas);
-  resizeCanvas();
-
-  // Toggle fullscreen on a click
-  canvas.addEventListener('click', () => {
-    if (!document.fullscreenElement) {
-      canvas.requestFullscreen();
-    } else {
-      document.exitFullscreen();
+    function rotationY(out, angle) {
+      const c = Math.cos(angle);
+      const s = Math.sin(angle);
+      out.set([
+        c, 0, -s, 0,
+        0, 1, 0, 0,
+        s, 0, c, 0,
+        0, 0, 0, 1
+      ]);
+      return out;
     }
-  });
 
-  // ---------------------------------------------------------
-  // 3) Shaders
-  // ---------------------------------------------------------
-  const vsSource = `
-    attribute vec2 aPosition;
-    attribute vec2 aTexCoord;
-    attribute float aColorMode;
-
-    varying vec2  vTexCoord;
-    varying float vColorMode;
-
-    void main(void) {
-      vTexCoord  = aTexCoord;
-      vColorMode = aColorMode;
-      gl_Position = vec4(aPosition, 0.0, 1.0);
+    function invertQuaternion(quaternion) {
+      const [x, y, z, w] = quaternion;
+      return [-x, -y, -z, w];
     }
-  `;
 
-  const fsSource = `
-    precision mediump float;
+    function multiplyQuaternions(a, b) {
+      return [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+      ];
+    }
 
-    varying vec2  vTexCoord;
-    varying float vColorMode;
+    function normalizeQuaternion(quaternion) {
+      const length = Math.hypot(quaternion[0], quaternion[1], quaternion[2], quaternion[3]);
+      if (length === 0) return null;
+      return quaternion.map((value) => value / length);
+    }
 
-    uniform vec4  uSolidColor;
-    uniform sampler2D uSampler;
+    function signedTwistAngle(quaternion, axis) {
+      const axisProjection =
+        quaternion[0] * axis[0] +
+        quaternion[1] * axis[1] +
+        quaternion[2] * axis[2];
+      const twist = normalizeQuaternion([
+        axis[0] * axisProjection,
+        axis[1] * axisProjection,
+        axis[2] * axisProjection,
+        quaternion[3]
+      ]);
+      if (!twist) return 0;
 
-    void main(void) {
-      // If vColorMode > 0.5 => "test" mode => solid color
-      // else => "texture" mode => sample from sprite
-      if (vColorMode > 0.5) {
-        gl_FragColor = uSolidColor;
+      const axisComponent =
+        twist[0] * axis[0] +
+        twist[1] * axis[1] +
+        twist[2] * axis[2];
+      return 2 * Math.atan2(axisComponent, twist[3]);
+    }
+
+    function updateRotationFromQuaternion(quaternion) {
+      if (!quaternion) return;
+
+      const modelQuaternion = invertQuaternion(quaternion);
+      if (!state.initialModelQuaternion) {
+        state.initialModelQuaternion = modelQuaternion;
+      }
+
+      const relativeQuaternion = multiplyQuaternions(
+        invertQuaternion(state.initialModelQuaternion),
+        modelQuaternion
+      );
+
+      state.sensorYaw = signedTwistAngle(relativeQuaternion, [0, 0, 1]);
+      state.hasSensorReading = true;
+    }
+
+    function pushVertex(target, point, color, alpha) {
+      target.push(point[0], point[1], point[2], color[0], color[1], color[2], alpha);
+    }
+
+    function pushTriangle(target, a, b, c, color, alpha) {
+      pushVertex(target, a, color, alpha);
+      pushVertex(target, b, color, alpha);
+      pushVertex(target, c, color, alpha);
+    }
+
+    function pushQuad(target, a, b, c, d, color, alpha) {
+      pushTriangle(target, a, b, c, color, alpha);
+      pushTriangle(target, a, c, d, color, alpha);
+    }
+
+    function cellCorners(col, row, radialOffset = 0, scale = 1) {
+      const theta = (col + 0.5) / COLS * Math.PI * 2;
+      const radial = [
+        Math.sin(theta),
+        0,
+        Math.cos(theta)
+      ];
+      const tangent = [
+        Math.cos(theta),
+        0,
+        -Math.sin(theta)
+      ];
+      const centerRadius = RADIUS + 0.1 + radialOffset;
+      const center = [
+        radial[0] * centerRadius,
+        (row + 0.5) * CELL_HEIGHT - ARENA_HEIGHT / 2,
+        radial[2] * centerRadius
+      ];
+      const halfWidth = RADIUS * (Math.PI * 2 / COLS) * 0.42 * scale;
+      const halfHeight = CELL_HEIGHT * 0.40 * scale;
+      const halfDepth = 0.09 * scale;
+      const corners = [];
+
+      for (const depth of [-halfDepth, halfDepth]) {
+        for (const vertical of [-halfHeight, halfHeight]) {
+          for (const horizontal of [-halfWidth, halfWidth]) {
+            corners.push([
+              center[0] + tangent[0] * horizontal + radial[0] * depth,
+              center[1] + vertical,
+              center[2] + tangent[2] * horizontal + radial[2] * depth
+            ]);
+          }
+        }
+      }
+      return corners;
+    }
+
+    function pushCell(target, col, row, color, alpha, radialOffset = 0, scale = 1) {
+      const p = cellCorners(col, row, radialOffset, scale);
+      pushQuad(target, p[4], p[5], p[7], p[6], color, alpha);
+      pushQuad(target, p[0], p[2], p[3], p[1], color, alpha * 0.4);
+      pushQuad(target, p[0], p[1], p[5], p[4], color, alpha * 0.72);
+      pushQuad(target, p[2], p[6], p[7], p[3], color, alpha * 0.72);
+      pushQuad(target, p[1], p[3], p[7], p[5], color, alpha * 0.7);
+      pushQuad(target, p[0], p[4], p[6], p[2], color, alpha * 0.7);
+    }
+
+    function pushLinePrism(target, a, b, width, color, alpha) {
+      const direction = normalize([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+      let side = normalize(cross(direction, [0, 1, 0]));
+      if (Math.hypot(side[0], side[1], side[2]) < 0.1) {
+        side = [width, 0, 0];
       } else {
-        gl_FragColor = texture2D(uSampler, vTexCoord);
+        side = side.map((value) => value * width);
+      }
+      const up = normalize(cross(side, direction)).map((value) => value * width);
+      const p1 = a.map((value, i) => value + side[i] + up[i]);
+      const p2 = a.map((value, i) => value - side[i] + up[i]);
+      const p3 = b.map((value, i) => value - side[i] + up[i]);
+      const p4 = b.map((value, i) => value + side[i] + up[i]);
+      pushQuad(target, p1, p2, p3, p4, color, alpha);
+    }
+
+    function buildArena() {
+      const surfaceVertices = [];
+      const gridVertices = [];
+      const gridRadius = RADIUS + 0.5;
+      const gridColor = [0.08, 0.88, 1.0];
+
+      for (let row = 0; row <= ROWS; row += 1) {
+        const y = row * CELL_HEIGHT - ARENA_HEIGHT / 2;
+        for (let col = 0; col < COLS; col += 1) {
+          const t1 = col / COLS * Math.PI * 2;
+          const t2 = (col + 1) / COLS * Math.PI * 2;
+          pushLinePrism(
+            gridVertices,
+            [Math.sin(t1) * gridRadius, y, Math.cos(t1) * gridRadius],
+            [Math.sin(t2) * gridRadius, y, Math.cos(t2) * gridRadius],
+            0.014,
+            gridColor,
+            row === 0 || row === ROWS ? 0.82 : 0.46
+          );
+        }
+      }
+
+      for (let col = 0; col < COLS; col += 1) {
+        const theta = col / COLS * Math.PI * 2;
+        const x = Math.sin(theta) * gridRadius;
+        const z = Math.cos(theta) * gridRadius;
+        pushLinePrism(
+          gridVertices,
+          [x, -ARENA_HEIGHT / 2, z],
+          [x, ARENA_HEIGHT / 2, z],
+          col % 4 === 0 ? 0.017 : 0.011,
+          gridColor,
+          col % 4 === 0 ? 0.62 : 0.34
+        );
+      }
+
+      for (let row = 0; row < ROWS; row += 1) {
+        for (let col = 0; col < COLS; col += 1) {
+          pushCell(surfaceVertices, col, row, [0.03, 0.28, 0.39], 0.038, -0.08, 0.94);
+        }
+      }
+
+      return {
+        surface: new Float32Array(surfaceVertices),
+        grid: new Float32Array(gridVertices)
+      };
+    }
+
+    const arenaGeometry = buildArena();
+    gl.bindBuffer(gl.ARRAY_BUFFER, surfaceBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, arenaGeometry.surface, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, arenaGeometry.grid, gl.STATIC_DRAW);
+
+    function cellKey(col, row) {
+      return `${(col + COLS) % COLS}:${row}`;
+    }
+
+    function makePlayer(id, col, row, dx, dy) {
+      return {
+        id,
+        color: COLORS[id],
+        col,
+        row,
+        dx,
+        dy,
+        pendingDx: dx,
+        pendingDy: dy,
+        humanUntil: 0,
+        trail: [{ col, row }]
+      };
+    }
+
+    function resetRound() {
+      state.occupied.clear();
+      state.players = [
+        makePlayer("red", 8, 5, 1, 0),
+        makePlayer("blue", 32, 12, -1, 0)
+      ];
+      for (const player of state.players) {
+        state.occupied.set(cellKey(player.col, player.row), player.id);
+      }
+      state.roundOverAt = 0;
+    }
+
+    function isOpen(col, row) {
+      return row >= 0 && row < ROWS && !state.occupied.has(cellKey(col, row));
+    }
+
+    function availableMoves(player) {
+      const choices = [
+        [player.dx, player.dy],
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1]
+      ];
+      return choices.filter(([dx, dy], index, list) => {
+        if (dx === -player.dx && dy === -player.dy) return false;
+        if (list.findIndex(([x, y]) => x === dx && y === dy) !== index) return false;
+        return isOpen((player.col + dx + COLS) % COLS, player.row + dy);
+      });
+    }
+
+    function chooseAutopilotMove(player) {
+      if (performance.now() < player.humanUntil) return;
+      const forwardCol = (player.col + player.dx + COLS) % COLS;
+      const forwardRow = player.row + player.dy;
+      const shouldTurn = !isOpen(forwardCol, forwardRow) || Math.random() < 0.1;
+      if (!shouldTurn) return;
+
+      const choices = availableMoves(player);
+      if (choices.length) {
+        const [dx, dy] = choices[Math.floor(Math.random() * choices.length)];
+        player.pendingDx = dx;
+        player.pendingDy = dy;
       }
     }
-  `;
 
-  function loadShader(type, source) {
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      console.error('Error compiling shader:', gl.getShaderInfoLog(shader));
-      gl.deleteShader(shader);
-      return null;
-    }
-    return shader;
-  }
-
-  const vertexShader   = loadShader(gl.VERTEX_SHADER, vsSource);
-  const fragmentShader = loadShader(gl.FRAGMENT_SHADER, fsSource);
-
-  const shaderProgram = gl.createProgram();
-  gl.attachShader(shaderProgram, vertexShader);
-  gl.attachShader(shaderProgram, fragmentShader);
-  gl.linkProgram(shaderProgram);
-
-  if (!gl.getProgramParameter(shaderProgram, gl.LINK_STATUS)) {
-    console.error('Could not link shader program:', gl.getProgramInfoLog(shaderProgram));
-    return;
-  }
-
-  gl.useProgram(shaderProgram);
-
-  // Location lookups
-  const aPosition   = gl.getAttribLocation(shaderProgram, 'aPosition');
-  const aTexCoord   = gl.getAttribLocation(shaderProgram, 'aTexCoord');
-  const aColorMode  = gl.getAttribLocation(shaderProgram, 'aColorMode');
-  const uSolidColor = gl.getUniformLocation(shaderProgram, 'uSolidColor');
-  const uSampler    = gl.getUniformLocation(shaderProgram, 'uSampler');
-
-  // ---------------------------------------------------------
-  // 4) Buffers (interleaved): [pos.x, pos.y, tex.x, tex.y, colorMode]
-  // ---------------------------------------------------------
-  const buffer = gl.createBuffer();
-
-  function createBufferData(posArray, texArray, colModeArray) {
-    // Each vertex => 5 floats: pos(2), tex(2), colorMode(1)
-    const data = [];
-    for (let i = 0; i < posArray.length; i += 2) {
-      data.push(
-        posArray[i], posArray[i + 1],    // position
-        texArray[i], texArray[i + 1],    // texCoord
-        colModeArray[i / 2]             // colorMode
+    function endRound(losers) {
+      if (state.roundOverAt) return;
+      const surviving = state.players.filter((player) => !losers.has(player.id));
+      if (surviving.length === 1) {
+        state.scores[surviving[0].id] += 1;
+      }
+      redScore.textContent = String(state.scores.red).padStart(2, "0");
+      blueScore.textContent = String(state.scores.blue).padStart(2, "0");
+      state.roundOverAt = performance.now();
+      flash.animate(
+        [{ opacity: 0 }, { opacity: 0.32 }, { opacity: 0 }],
+        { duration: 360, easing: "ease-out" }
       );
     }
-    return new Float32Array(data);
-  }
 
-  let positions    = null;
-  let texcoords    = null;
-  let colorModeArr = null;
+    function stepGame(now) {
+      if (state.roundOverAt) {
+        if (now - state.roundOverAt > 1200) resetRound();
+        return;
+      }
 
-  function setupQuad(aspect) {
-    // Fit the sub-frame fully in [-1..+1].
-    // If aspect >= 1 => wide => width=2, height=2/aspect
-    // If aspect < 1  => tall => height=2, width=2*aspect
-    let halfWidth, halfHeight;
-    if (aspect >= 1.0) {
-      halfWidth  = 1.0;
-      halfHeight = 1.0 / aspect;
-    } else {
-      halfHeight = 1.0;
-      halfWidth  = aspect;
+      const proposed = [];
+      for (const player of state.players) {
+        chooseAutopilotMove(player);
+        if (!(player.pendingDx === -player.dx && player.pendingDy === -player.dy)) {
+          player.dx = player.pendingDx;
+          player.dy = player.pendingDy;
+        }
+        proposed.push({
+          player,
+          col: (player.col + player.dx + COLS) % COLS,
+          row: player.row + player.dy
+        });
+      }
+
+      const losers = new Set();
+      for (const move of proposed) {
+        if (!isOpen(move.col, move.row)) losers.add(move.player.id);
+      }
+      if (
+        proposed[0].col === proposed[1].col &&
+        proposed[0].row === proposed[1].row
+      ) {
+        losers.add("red");
+        losers.add("blue");
+      }
+      if (losers.size) {
+        endRound(losers);
+        return;
+      }
+
+      for (const move of proposed) {
+        move.player.col = move.col;
+        move.player.row = move.row;
+        move.player.trail.push({ col: move.col, row: move.row });
+        state.occupied.set(cellKey(move.col, move.row), move.player.id);
+      }
     }
 
-    positions = new Float32Array([
-      -halfWidth, -halfHeight,
-       halfWidth, -halfHeight,
-      -halfWidth,  halfHeight,
-       halfWidth,  halfHeight
-    ]);
-
-    // Texture coords are updated each frame from the phone orientation.
-    texcoords = new Float32Array([0,0, 1,0, 0,1, 1,1]);
-    colorModeArr = [0, 0, 0, 0];
-
-    const data = createBufferData(positions, texcoords, colorModeArr);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-  }
-
-  // ---------------------------------------------------------
-  // 5) Texture loading (if mode includes "texture")
-  // ---------------------------------------------------------
-  let texture       = null;
-  let subImageIdx   = 0;
-  let isRendering   = false;
-  let quadReady     = false;
-
-  // Example dictionary for the images
-  const textureImages = {
-    electronics32: 'electronics32.png', // 32 sub-frames => 8x4
-    cyber32: 'cybercirujas32.png',     // 32 sub-frames => 8x4
-    statue32: 'statue32.png',     // 32 sub-frames => 8x4
-    viking32: 'viking32.png'      // 32 sub-frames => 8x4
-  };
-  const textureImageEntries = Object.entries(textureImages);
-  let textureImageIndex = Math.max(
-    0,
-    textureImageEntries.findIndex(([textureMode]) => textureMode === mode)
-  );
-
-  // Flip Y to match typical top-left origin of images
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-
-  texture = gl.createTexture();
-  if (textureImageEntries.length === 0) {
-    showSensorMessage('No textures configured.');
-    return;
-  }
-
-  function uploadTextureImage(image) {
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA,
-                  gl.UNSIGNED_BYTE, image);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  }
-
-  function loadTextureImage(index) {
-    const [, texturePath] = textureImageEntries[index];
-    const image = new Image();
-
-    image.onload = function() {
-      uploadTextureImage(image);
-
-      if (!quadReady) {
-        setupQuad(1);
-        quadReady = true;
+    function buildDynamicGeometry() {
+      const vertices = [];
+      for (const player of state.players) {
+        for (let index = 0; index < player.trail.length; index += 1) {
+          const cell = player.trail[index];
+          const isHead = index === player.trail.length - 1;
+          const alpha = 0.72;
+          pushCell(vertices, cell.col, cell.row, player.color, alpha, isHead ? 0.16 : 0.09, isHead ? 1.13 : 0.94);
+          if (isHead) {
+            pushCell(vertices, cell.col, cell.row, player.color, 0.12, 0.24, 1.48);
+          }
+        }
       }
+      return new Float32Array(vertices);
+    }
 
-      if (!isRendering) {
-        isRendering = true;
-        requestAnimationFrame(render);
-      }
-    };
-    image.onerror = function() {
-      showSensorMessage(`Could not load texture "${texturePath}".`);
-    };
-    image.src = texturePath;
-  }
-
-  function loadNextTextureImage() {
-    textureImageIndex = (textureImageIndex + 1) % textureImageEntries.length;
-    loadTextureImage(textureImageIndex);
-  }
-
-  loadTextureImage(textureImageIndex);
-  window.setInterval(loadNextTextureImage, textureSwapIntervalMs);
-
-  // ---------------------------------------------------------
-  // 6) Render loop
-  // ---------------------------------------------------------
-  function render() {
-    gl.clearColor(0, 0, 0, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
-    {
-      const columns = textureColumns;
-      const rows = textureRows;
-
-      // Each texture has 32 frames in an 8x4 grid.
-      const totalFrames = columns * rows;
-
-      subImageIdx = hasSensorReading
-        ? frameIndexFromRotation(rotationAngle, initialRotationAngle, totalFrames)
-        : 0;
-
-      // Bind the texture & set sampler uniform
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.uniform1i(uSampler, 0);
-
-      // Figure out which row/column:
-      // We want to go left to right, then next row, top to bottom
-      // subImageIdx=0 => top-left
-      // subImageIdx=1 => top, next col
-      // ...
-      // subImageIdx=7 => top-right (if columns=8)
-      // subImageIdx=8 => second row, left
-      // ...
-      const col = subImageIdx % columns;
-      const row = Math.floor(subImageIdx / columns);
-
-      // If you want top row = row=0 in reading order, but the texture
-      // is flipped in Y, you can invert the row to ensure
-      // top is shown first:
-      const invertedRow = (rows - 1) - row;
-
-      // Compute the sub-frame in UV space
-      const uLeft   = col * (1 / columns);
-      const uRight  = uLeft + (1 / columns);
-      const vTop    = invertedRow * (1 / rows);
-      const vBottom = vTop + (1 / rows);
-
-      // Rebuild the interleaved data => positions remain same
-      const data = [];
-      for (let i = 0; i < 4; i++) {
-        const px = positions[i * 2];
-        const py = positions[i * 2 + 1];
-
-        // original uv => i=0 => (0,0), i=1 => (1,0), i=2 => (0,1), i=3 => (1,1)
-        // Map oldU=0 => uLeft, oldU=1 => uRight
-        //     oldV=0 => vTop,  oldV=1 => vBottom
-        const oldU = (i % 2 === 1) ? 1.0 : 0.0;
-        const oldV = (i >= 2)      ? 1.0 : 0.0;
-
-        const newU = oldU > 0.5 ? uRight : uLeft;
-        const newV = oldV > 0.5 ? vBottom : vTop;
-
-        // colorModeArr[i] = 0 => "texture"
-        data.push(px, py, newU, newV, 0);
-      }
+    function bindAndDraw(buffer, vertices, usage) {
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      if (usage) gl.bufferData(gl.ARRAY_BUFFER, vertices, usage);
+      const stride = 7 * Float32Array.BYTES_PER_ELEMENT;
+      gl.vertexAttribPointer(aPosition, 3, gl.FLOAT, false, stride, 0);
+      gl.vertexAttribPointer(aColor, 4, gl.FLOAT, false, stride, 3 * Float32Array.BYTES_PER_ELEMENT);
+      gl.drawArrays(gl.TRIANGLES, 0, vertices.length / 7);
     }
 
-    // Use program
-    gl.useProgram(shaderProgram);
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const width = Math.floor(canvas.clientWidth * dpr);
+      const height = Math.floor(canvas.clientHeight * dpr);
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        gl.viewport(0, 0, width, height);
+      }
+    }
 
-    // Set up attribute pointers
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    const stride = 5 * 4; // 5 floats per vertex => 20 bytes
-    gl.enableVertexAttribArray(aPosition);
-    gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, stride, 0);
+    const projection = new Float32Array(16);
+    const view = new Float32Array(16);
+    const model = new Float32Array(16);
+    const viewModel = new Float32Array(16);
+    const mvp = new Float32Array(16);
 
-    gl.enableVertexAttribArray(aTexCoord);
-    gl.vertexAttribPointer(aTexCoord, 2, gl.FLOAT, false, stride, 2 * 4);
+    function render(now) {
+      resize();
+      while (now - state.lastStep >= STEP_MS) {
+        stepGame(now);
+        state.lastStep += STEP_MS;
+      }
 
-    gl.enableVertexAttribArray(aColorMode);
-    gl.vertexAttribPointer(aColorMode, 1, gl.FLOAT, false, stride, 4 * 4);
+      gl.clearColor(0.003, 0.008, 0.025, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // Draw
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      const aspect = canvas.width / Math.max(1, canvas.height);
+      perspective(projection, Math.PI / 4.2, aspect, 0.1, 60);
+      const cameraYaw = state.baseYaw + state.sensorYaw;
+      const eye = [
+        Math.sin(cameraYaw) * state.distance,
+        0,
+        Math.cos(cameraYaw) * state.distance
+      ];
+      lookAt(view, eye, [0, 0, 0], [0, 1, 0]);
+      rotationY(model, 0);
+      multiply(viewModel, view, model);
+      multiply(mvp, projection, viewModel);
+      gl.uniformMatrix4fv(uMvp, false, mvp);
 
+      gl.depthMask(false);
+      bindAndDraw(surfaceBuffer, arenaGeometry.surface);
+      const dynamicVertices = buildDynamicGeometry();
+      bindAndDraw(dynamicBuffer, dynamicVertices, gl.DYNAMIC_DRAW);
+      bindAndDraw(gridBuffer, arenaGeometry.grid);
+      gl.depthMask(true);
+
+      requestAnimationFrame(render);
+    }
+
+    function steer(playerId, dx, dy) {
+      const player = state.players.find((candidate) => candidate.id === playerId);
+      if (!player || (dx === -player.dx && dy === -player.dy)) return;
+      player.pendingDx = dx;
+      player.pendingDy = dy;
+      player.humanUntil = performance.now() + 5000;
+    }
+
+    window.addEventListener("keydown", (event) => {
+      const key = event.key.toLowerCase();
+      const controls = {
+        w: ["red", 0, 1],
+        s: ["red", 0, -1],
+        a: ["red", -1, 0],
+        d: ["red", 1, 0],
+        arrowup: ["blue", 0, 1],
+        arrowdown: ["blue", 0, -1],
+        arrowleft: ["blue", -1, 0],
+        arrowright: ["blue", 1, 0]
+      };
+
+      if (controls[key]) {
+        event.preventDefault();
+        steer(...controls[key]);
+      } else if (event.code === "Space") {
+        event.preventDefault();
+        state.scores.red = 0;
+        state.scores.blue = 0;
+        redScore.textContent = "00";
+        blueScore.textContent = "00";
+        resetRound();
+      }
+    });
+
+    async function requestDeviceOrientationPermission() {
+      if (!window.DeviceOrientationEvent ||
+          typeof window.DeviceOrientationEvent.requestPermission !== "function") {
+        return true;
+      }
+
+      try {
+        return await window.DeviceOrientationEvent.requestPermission() === "granted";
+      } catch (error) {
+        console.warn("Unable to request device orientation permission:", error);
+        return false;
+      }
+    }
+
+    function showSensorPermissionButton() {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Enable motion";
+      Object.assign(button.style, {
+        position: "fixed",
+        left: "50%",
+        top: "50%",
+        zIndex: "5",
+        transform: "translate(-50%, -50%)",
+        padding: "12px 18px",
+        border: "1px solid white",
+        borderRadius: "6px",
+        background: "black",
+        color: "white",
+        font: "16px system-ui, sans-serif"
+      });
+      button.addEventListener("click", async () => {
+        if (await requestDeviceOrientationPermission()) {
+          button.remove();
+          startOrientationSensor();
+        }
+      }, { once: true });
+      document.body.appendChild(button);
+    }
+
+    function startOrientationSensor() {
+      try {
+        const sensor = new AbsoluteOrientationSensor({
+          frequency: 60,
+          coordinateSystem: "screen",
+          referenceFrame: "screen"
+        });
+        sensor.onreading = () => updateRotationFromQuaternion(sensor.quaternion);
+        sensor.onerror = (event) => {
+          console.warn("AbsoluteOrientationSensor error:", event.error);
+        };
+        sensor.start();
+      } catch (error) {
+        console.warn("Unable to start AbsoluteOrientationSensor:", error);
+      }
+    }
+
+    if (
+      window.DeviceOrientationEvent &&
+      typeof window.DeviceOrientationEvent.requestPermission === "function"
+    ) {
+      showSensorPermissionButton();
+    } else {
+      startOrientationSensor();
+    }
+
+    resetRound();
     requestAnimationFrame(render);
-  }
-})();
-</script>
-
+  })();
+  </script>
 </body>
 </html>
